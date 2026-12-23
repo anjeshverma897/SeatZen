@@ -4,8 +4,8 @@
   "description": "SeatZen RailSync backend",
   "main": "src/app.js",
   "scripts": {
-    "dev": "nodemon src/app.js",
-    "start": "node src/app.js",
+    "dev": "nodemon server.js",
+    "start": "nodemon server.js",
     "db:seed": "node prisma/seed.js"
   },
   "keywords": [],
