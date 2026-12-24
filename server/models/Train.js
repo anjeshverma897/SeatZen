@@ -45,7 +45,6 @@ const trainSchema = new mongoose.Schema(
 
         arrivalTime: String,
         departureTime: String,
-
         dayNumber: Number,
         distance: Number
       }
@@ -53,10 +52,7 @@ const trainSchema = new mongoose.Schema(
 
     runningDays: {
       type: [String],
-      enum: [
-        "MON", "TUE", "WED",
-        "THU", "FRI", "SAT", "SUN"
-      ],
+      enum: ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"],
       required: true
     },
 
@@ -72,13 +68,20 @@ const trainSchema = new mongoose.Schema(
           type: Number,
           required: true,
           min: 1
+        },
+
+        farePerKm: {
+          type: Number,
+          required: true,
+          min: 0
         }
       }
     ],
 
     totalDistance: {
       type: Number,
-      min: 0
+      required: true,
+      min: 1
     },
 
     isActive: {
@@ -86,9 +89,7 @@ const trainSchema = new mongoose.Schema(
       default: true
     }
   },
-  {
-    timestamps: true
-  }
+  { timestamps: true }
 );
 
 trainSchema.index({ source: 1, destination: 1 });

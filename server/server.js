@@ -20,6 +20,8 @@ dotenv.config({
 
 const authRoutes = require("./routes/authRoutes");
 const trainRoutes = require("./routes/trainRoutes");
+const seatInventoryRoutes = require("./routes/seatInventoryRoutes");
+const bookingRoutes = require("./routes/bookingRoutes");
 
 // =====================================
 // 3. Initialize Express
@@ -68,6 +70,12 @@ app.use("/api/auth", authRoutes);
 
 // Train Management APIs
 app.use("/api/trains", trainRoutes);
+
+// Seat Inventory APIs
+app.use("/api/seat-inventory", seatInventoryRoutes);
+
+// Booking APIs
+app.use("/api/bookings", bookingRoutes);
 
 // =====================================
 // 8. Handle Unknown Routes
