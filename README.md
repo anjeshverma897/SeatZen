@@ -12,6 +12,7 @@ I’m building this project to understand how real-world booking systems work, e
 - **Train details** — View train information, routes, and schedules.
 - **Seat availability** — Check available seats before booking.
 - **Ticket booking** — Submit passenger details and create a booking.
+- **Payment Interface**-confirm payment then next steps.
 - **Booking history** — View previously created bookings.
 - **Ticket cancellation** — Cancel an existing booking.
 - **PNR status** — Check booking details using a PNR number.
