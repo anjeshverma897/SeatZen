@@ -1,7 +1,50 @@
+
 const mongoose = require("mongoose");
 
 const SeatInventory = require("../models/SeatInventory");
 const Train = require("../models/Train");
+
+// Generate seats for a coach
+const generateCoachSeats = (coachNumber, totalSeats, travelClass) => {
+  const seats = [];
+
+  // Illustrative berth patterns for each class
+  const berthPatterns = {
+    SL: [
+      "LOWER", "MIDDLE", "UPPER",
+      "LOWER", "MIDDLE", "UPPER",
+      "SIDE_LOWER", "SIDE_UPPER"
+    ],
+    "3A": [
+      "LOWER", "MIDDLE", "UPPER",
+      "LOWER", "MIDDLE", "UPPER",
+      "SIDE_LOWER", "SIDE_UPPER"
+    ],
+    "2A": [
+      "LOWER", "UPPER",
+      "LOWER", "UPPER",
+      "SIDE_LOWER", "SIDE_UPPER"
+    ],
+    "1A": [
+      "LOWER", "UPPER"
+    ],
+    CC: ["SEAT"],
+    EC: ["SEAT"]
+  };
+
+  const pattern = berthPatterns[travelClass];
+
+  for (let i = 1; i <= totalSeats; i++) {
+    seats.push({
+      seatNumber: String(i).padStart(2, "0"),
+      coachNumber,
+      berthType: pattern[(i - 1) % pattern.length],
+      status: "AVAILABLE"
+    });
+  }
+
+  return seats;
+};
 
 // 1. Create seat inventory
 const createSeatInventory = async (req, res) => {
@@ -10,8 +53,7 @@ const createSeatInventory = async (req, res) => {
       trainId,
       journeyDate,
       travelClass,
-      coachNumber,
-      totalSeats
+      coaches
     } = req.body;
 
     // Validate required fields
@@ -19,12 +61,20 @@ const createSeatInventory = async (req, res) => {
       !trainId ||
       !journeyDate ||
       !travelClass ||
-      !coachNumber ||
-      !totalSeats
+      !Array.isArray(coaches) ||
+      coaches.length === 0
     ) {
       return res.status(400).json({
         success: false,
-        message: "All fields are required"
+        message: "Train ID, journey date, travel class and coaches are required"
+      });
+    }
+
+    // Validate train ID
+    if (!mongoose.isValidObjectId(trainId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid train ID"
       });
     }
 
@@ -38,69 +88,126 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    if (!Number.isInteger(totalSeats) || totalSeats < 1) {
+    // Validate journey date
+    if (
+      typeof journeyDate !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate)
+    ) {
       return res.status(400).json({
         success: false,
-        message: "Total seats must be a positive integer"
+        message: "Journey date must use YYYY-MM-DD format"
       });
     }
 
-    // Validate journey date
-    const date = new Date(journeyDate);
+    const date = new Date(`${journeyDate}T00:00:00.000Z`);
 
-    if (Number.isNaN(date.getTime())) {
+    if (
+      Number.isNaN(date.getTime()) ||
+      date.toISOString().slice(0, 10) !== journeyDate
+    ) {
       return res.status(400).json({
         success: false,
         message: "Invalid journey date"
       });
     }
 
-    // Check train exists
-    const train = await Train.findById(trainId);
+    // Validate coaches
+    const coachNumbers = new Set();
 
-    if (!train || !train.isActive) {
+    for (const coach of coaches) {
+      if (
+        typeof coach.coachNumber !== "string" ||
+        !coach.coachNumber.trim() ||
+        !Number.isInteger(coach.totalSeats) ||
+        coach.totalSeats < 1
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Each coach needs a valid coach number and positive seat count"
+        });
+      }
+
+      const coachNumber = coach.coachNumber.trim();
+
+      if (coachNumbers.has(coachNumber)) {
+        return res.status(400).json({
+          success: false,
+          message: "Duplicate coach numbers are not allowed"
+        });
+      }
+
+      coachNumbers.add(coachNumber);
+    }
+
+    // 2. Check train exists
+    const train = await Train.findOne({
+      _id: trainId,
+      isActive: true
+    });
+
+    if (!train) {
       return res.status(404).json({
         success: false,
         message: "Train not found or inactive"
       });
     }
 
-    // Check duplicate inventory
-    const existingInventory = await SeatInventory.findOne({
-      train: trainId,
-      journeyDate: date,
-      travelClass
-    });
+    // 3. Check class is configured on train
+    const selectedClass = train.classes.find(
+      item => item.classCode === travelClass
+    );
 
-    if (existingInventory) {
-      return res.status(409).json({
+    if (!selectedClass) {
+      return res.status(400).json({
         success: false,
-        message: "Inventory already exists for this train, date and class"
+        message: "This class is not available on the selected train"
       });
     }
 
-    // Generate seats
-    const seats = [];
+    // 4. Calculate seats
+    const totalSeats = coaches.reduce(
+      (total, coach) => total + coach.totalSeats,
+      0
+    );
 
-    for (let i = 1; i <= totalSeats; i++) {
-      seats.push({
-        seatNumber: String(i),
+    // 5. Generate all seats
+    const allSeats = [];
+    const coachConfigurations = [];
+
+    for (const coach of coaches) {
+      const coachNumber = coach.coachNumber.trim();
+
+      coachConfigurations.push({
         coachNumber,
-        status: "AVAILABLE"
+        totalSeats: coach.totalSeats,
+        availableSeats: coach.totalSeats
       });
+
+      const generatedSeats = generateCoachSeats(
+        coachNumber,
+        coach.totalSeats,
+        travelClass
+      );
+
+      allSeats.push(...generatedSeats);
     }
 
-    // Save inventory
+    // 6. Create inventory
     const inventory = await SeatInventory.create({
       train: trainId,
       journeyDate: date,
       travelClass,
+
+      coaches: coachConfigurations,
+      totalCoaches: coachConfigurations.length,
+
       totalSeats,
       availableSeats: totalSeats,
       bookedSeats: 0,
       racCount: 0,
       waitingListCount: 0,
-      seats
+
+      seats: allSeats
     });
 
     return res.status(201).json({
@@ -113,7 +220,7 @@ const createSeatInventory = async (req, res) => {
     if (error.code === 11000) {
       return res.status(409).json({
         success: false,
-        message: "Inventory already exists"
+        message: "Inventory already exists for this train, date and class"
       });
     }
 
@@ -126,11 +233,11 @@ const createSeatInventory = async (req, res) => {
   }
 };
 
+// 2. Get seat availability
 const getSeatAvailability = async (req, res) => {
   try {
     const { trainId, journeyDate, travelClass } = req.query;
 
-    // Validate required parameters
     if (!trainId || !journeyDate || !travelClass) {
       return res.status(400).json({
         success: false,
@@ -138,7 +245,6 @@ const getSeatAvailability = async (req, res) => {
       });
     }
 
-    // Validate MongoDB ObjectId
     if (!mongoose.isValidObjectId(trainId)) {
       return res.status(400).json({
         success: false,
@@ -146,7 +252,6 @@ const getSeatAvailability = async (req, res) => {
       });
     }
 
-    // Validate travel class
     const allowedClasses = ["SL", "3A", "2A", "1A", "CC", "EC"];
 
     if (!allowedClasses.includes(travelClass)) {
@@ -156,13 +261,8 @@ const getSeatAvailability = async (req, res) => {
       });
     }
 
-    // Validate and normalize date
-    const date = new Date(journeyDate);
-
     if (
-      Number.isNaN(date.getTime()) ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate) ||
-      date.toISOString().slice(0, 10) !== journeyDate
+      !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate)
     ) {
       return res.status(400).json({
         success: false,
@@ -170,12 +270,26 @@ const getSeatAvailability = async (req, res) => {
       });
     }
 
-    // Find inventory
+    const date = new Date(`${journeyDate}T00:00:00.000Z`);
+
+    if (
+      Number.isNaN(date.getTime()) ||
+      date.toISOString().slice(0, 10) !== journeyDate
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid journey date"
+      });
+    }
+
     const inventory = await SeatInventory.findOne({
       train: trainId,
       journeyDate: date,
       travelClass
-    }).populate("train", "trainNumber trainName source destination");
+    }).populate(
+      "train",
+      "trainNumber trainName source destination"
+    );
 
     if (!inventory) {
       return res.status(404).json({
@@ -184,18 +298,24 @@ const getSeatAvailability = async (req, res) => {
       });
     }
 
-    // Send availability
     return res.status(200).json({
       success: true,
       data: {
         train: inventory.train,
         journeyDate: inventory.journeyDate,
         travelClass: inventory.travelClass,
+
+        totalCoaches: inventory.totalCoaches,
+        coaches: inventory.coaches,
+
         totalSeats: inventory.totalSeats,
         availableSeats: inventory.availableSeats,
         bookedSeats: inventory.bookedSeats,
+
         racCount: inventory.racCount,
-        waitingListCount: inventory.waitingListCount
+        waitingListCount: inventory.waitingListCount,
+
+        seats: inventory.seats
       }
     });
 
@@ -209,8 +329,7 @@ const getSeatAvailability = async (req, res) => {
   }
 };
 
-
 module.exports = {
   createSeatInventory,
-  getSeatAvailability,
+  getSeatAvailability
 };

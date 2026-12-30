@@ -29,7 +29,10 @@ const createTrain = async (req, res) => {
       });
     }
 
-    if (source.trim().toUpperCase() === destination.trim().toUpperCase()) {
+    if (
+      source.trim().toUpperCase() ===
+      destination.trim().toUpperCase()
+    ) {
       return res.status(400).json({
         success: false,
         message: "Source and destination cannot be the same"
@@ -81,8 +84,9 @@ const createTrain = async (req, res) => {
 // 2. Get all active trains
 const getAllTrains = async (req, res) => {
   try {
-    const trains = await Train.find({ isActive: true })
-      .sort({ trainNumber: 1 });
+    const trains = await Train.find({
+      isActive: true
+    }).sort({ trainNumber: 1 });
 
     return res.status(200).json({
       success: true,
@@ -166,7 +170,8 @@ const updateTrain = async (req, res) => {
     if (
       updates.source &&
       updates.destination &&
-      updates.source.trim().toUpperCase() === updates.destination.trim().toUpperCase()
+      updates.source.trim().toUpperCase() ===
+      updates.destination.trim().toUpperCase()
     ) {
       return res.status(400).json({
         success: false,
@@ -175,7 +180,10 @@ const updateTrain = async (req, res) => {
     }
 
     const train = await Train.findOneAndUpdate(
-      { _id: req.params.id, isActive: true },
+      {
+        _id: req.params.id,
+        isActive: true
+      },
       updates,
       {
         new: true,
@@ -216,9 +224,16 @@ const updateTrain = async (req, res) => {
 const deleteTrain = async (req, res) => {
   try {
     const train = await Train.findOneAndUpdate(
-      { _id: req.params.id, isActive: true },
-      { isActive: false },
-      { new: true }
+      {
+        _id: req.params.id,
+        isActive: true
+      },
+      {
+        isActive: false
+      },
+      {
+        new: true
+      }
     );
 
     if (!train) {
@@ -247,12 +262,14 @@ const deleteTrain = async (req, res) => {
     });
   }
 };
-// 6. Search trains by source and destination
-// 6. Search trains including intermediate stations
+
+
+// 6. Search trains by station name or code
 const searchTrains = async (req, res) => {
   try {
     const { source, destination } = req.query;
 
+    // Validate required fields
     if (!source || !destination) {
       return res.status(400).json({
         success: false,
@@ -260,35 +277,58 @@ const searchTrains = async (req, res) => {
       });
     }
 
-    const sourceCode = source.trim().toUpperCase();
-    const destinationCode = destination.trim().toUpperCase();
+    // Normalize input
+    const normalize = (value) =>
+      value.trim().toLowerCase().replace(/\s+/g, " ");
 
-    if (sourceCode === destinationCode) {
+    const sourceInput = normalize(source);
+    const destinationInput = normalize(destination);
+
+    if (
+      !sourceInput ||
+      !destinationInput ||
+      sourceInput === destinationInput
+    ) {
       return res.status(400).json({
         success: false,
-        message: "Source and destination cannot be the same"
+        message: "Invalid source or destination"
       });
     }
 
+    // Find active trains
     const trains = await Train.find({
-      isActive: true,
-      "stops.stationCode": {
-        $all: [sourceCode, destinationCode]
-      }
+      isActive: true
     });
 
+    // Match station name or station code
+    const stationMatches = (stop, input) => {
+      const stationName = normalize(stop.stationName || "");
+      const stationCode = normalize(stop.stationCode || "");
+
+      return (
+        stationCode === input ||
+        stationName === input ||
+        stationName.startsWith(input + " ")
+      );
+    };
+
+    // Filter trains based on route order
     const matchingTrains = trains.filter((train) => {
-      const sourceIndex = train.stops.findIndex(
-        stop => stop.stationCode === sourceCode
+      const stops = train.stops || [];
+
+      const sourceIndex = stops.findIndex((stop) =>
+        stationMatches(stop, sourceInput)
       );
 
-      const destinationIndex = train.stops.findIndex(
-        stop => stop.stationCode === destinationCode
+      const destinationIndex = stops.findIndex((stop) =>
+        stationMatches(stop, destinationInput)
       );
 
-      return sourceIndex !== -1 &&
-             destinationIndex !== -1 &&
-             sourceIndex < destinationIndex;
+      return (
+        sourceIndex !== -1 &&
+        destinationIndex !== -1 &&
+        sourceIndex < destinationIndex
+      );
     });
 
     return res.status(200).json({
@@ -298,6 +338,8 @@ const searchTrains = async (req, res) => {
     });
 
   } catch (error) {
+    console.error("Train search error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Failed to search trains"
@@ -305,6 +347,8 @@ const searchTrains = async (req, res) => {
   }
 };
 
+
+// Export all controllers
 module.exports = {
   createTrain,
   getAllTrains,

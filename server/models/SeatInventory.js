@@ -1,6 +1,33 @@
 
 const mongoose = require("mongoose");
 
+// Coach configuration schema
+const coachSchema = new mongoose.Schema(
+  {
+    coachNumber: {
+      type: String,
+      required: true,
+      trim: true
+    },
+
+    totalSeats: {
+      type: Number,
+      required: true,
+      min: 1
+    },
+
+    availableSeats: {
+      type: Number,
+      default: function () {
+        return this.totalSeats;
+      },
+      min: 0
+    }
+  },
+  { _id: false }
+);
+
+// Individual seat schema
 const seatSchema = new mongoose.Schema(
   {
     seatNumber: {
@@ -15,9 +42,28 @@ const seatSchema = new mongoose.Schema(
       trim: true
     },
 
+    berthType: {
+      type: String,
+      enum: [
+        "LOWER",
+        "MIDDLE",
+        "UPPER",
+        "SIDE_LOWER",
+        "SIDE_UPPER",
+        "SEAT"
+      ],
+      default: "LOWER"
+    },
+
     status: {
       type: String,
-      enum: ["AVAILABLE", "LOCKED", "BOOKED", "RAC", "WAITING"],
+      enum: [
+        "AVAILABLE",
+        "LOCKED",
+        "BOOKED",
+        "RAC",
+        "WAITING"
+      ],
       default: "AVAILABLE"
     },
 
@@ -36,6 +82,7 @@ const seatSchema = new mongoose.Schema(
   { _id: true }
 );
 
+// Main seat inventory schema
 const seatInventorySchema = new mongoose.Schema(
   {
     train: {
@@ -55,6 +102,25 @@ const seatInventorySchema = new mongoose.Schema(
       required: true
     },
 
+    // Coach-wise configuration
+    coaches: {
+      type: [coachSchema],
+      required: true,
+      validate: {
+        validator: function (coaches) {
+          return coaches.length > 0;
+        },
+        message: "At least one coach is required"
+      }
+    },
+
+    totalCoaches: {
+      type: Number,
+      required: true,
+      min: 1
+    },
+
+    // Seat counters
     totalSeats: {
       type: Number,
       required: true,
@@ -85,10 +151,29 @@ const seatInventorySchema = new mongoose.Schema(
       min: 0
     },
 
-    seats: [seatSchema]
+    // All generated seats
+    seats: {
+      type: [seatSchema],
+      default: []
+    }
   },
   { timestamps: true }
 );
+
+// Prevent duplicate coach numbers
+seatInventorySchema.path("coaches").validate(function (coaches) {
+  const coachNumbers = coaches.map(coach => coach.coachNumber);
+  return new Set(coachNumbers).size === coachNumbers.length;
+}, "Duplicate coach numbers are not allowed");
+
+// Prevent duplicate seat numbers within the same coach
+seatInventorySchema.path("seats").validate(function (seats) {
+  const seatKeys = seats.map(
+    seat => `${seat.coachNumber}-${seat.seatNumber}`
+  );
+
+  return new Set(seatKeys).size === seatKeys.length;
+}, "Duplicate seat numbers within a coach are not allowed");
 
 // One inventory per train, date and class
 seatInventorySchema.index(
@@ -96,4 +181,7 @@ seatInventorySchema.index(
   { unique: true }
 );
 
-module.exports = mongoose.model("SeatInventory", seatInventorySchema);
+module.exports = mongoose.model(
+  "SeatInventory",
+  seatInventorySchema
+);

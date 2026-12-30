@@ -6,14 +6,15 @@ const Booking = require("../models/Booking");
 const Train = require("../models/Train");
 const SeatInventory = require("../models/SeatInventory");
 
-// Generate unique PNR
-const generatePNR = () => {
-  return crypto.randomInt(1000000000, 9999999999).toString();
-};
+const generatePNR = () =>
+  crypto.randomInt(1000000000, 10000000000).toString();
 
-// Create booking
 const createBooking = async (req, res) => {
-  const session = await mongoose.startSession();
+  let inventoryId = null;
+  let bookingId = null;
+  let reservedSeatIds = [];
+  let seatsReserved = false;
+  const updatedCoaches = [];
 
   try {
     const {
@@ -24,7 +25,7 @@ const createBooking = async (req, res) => {
       passengers
     } = req.body;
 
-    // 1. Validate required fields
+    // 1. Validate request
     if (
       !trainId ||
       !journeyDate ||
@@ -38,7 +39,20 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // 2. Validate passengers
+    if (!req.userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
+    }
+
+    if (!mongoose.isValidObjectId(trainId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid train ID"
+      });
+    }
+
     if (
       passengers.length < 1 ||
       passengers.length > 6 ||
@@ -60,9 +74,11 @@ const createBooking = async (req, res) => {
       });
     }
 
+    // 2. Validate passengers
     for (const passenger of passengers) {
       if (
-        !passenger.name?.trim() ||
+        typeof passenger.name !== "string" ||
+        !passenger.name.trim() ||
         !Number.isInteger(Number(passenger.age)) ||
         Number(passenger.age) < 1 ||
         Number(passenger.age) > 120 ||
@@ -75,14 +91,7 @@ const createBooking = async (req, res) => {
       }
     }
 
-    // 3. Validate train and journey date
-    if (!mongoose.isValidObjectId(trainId)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid train ID"
-      });
-    }
-
+    // 3. Validate journey date
     if (
       typeof journeyDate !== "string" ||
       !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate)
@@ -105,131 +114,549 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // 4. Start MongoDB transaction
-    await session.withTransaction(async () => {
-
-      const train = await Train.findOne({
-        _id: trainId,
-        isActive: true
-      }).session(session);
-
-      if (!train) {
-        throw new Error("TRAIN_NOT_FOUND");
-      }
-
-      // 5. Find selected class
-      const selectedClass = train.classes.find(
-        item => item.classCode === travelClass
-      );
-
-      if (!selectedClass) {
-        throw new Error("INVALID_CLASS");
-      }
-
-      // 6. Find seat inventory
-      const inventory = await SeatInventory.findOne({
-        train: trainId,
-        journeyDate: date,
-        travelClass
-      }).session(session);
-
-      if (!inventory) {
-        throw new Error("INVENTORY_NOT_FOUND");
-      }
-
-      // 7. Check selected seats
-      const selectedSeats = inventory.seats.filter(seat =>
-        seatIds.includes(seat._id.toString())
-      );
-
-      if (selectedSeats.length !== seatIds.length) {
-        throw new Error("INVALID_SEATS");
-      }
-
-      if (selectedSeats.some(seat => seat.status !== "AVAILABLE")) {
-        throw new Error("SEATS_UNAVAILABLE");
-      }
-
-      // 8. Calculate fare
-      const fare = Math.round(
-        train.totalDistance * selectedClass.farePerKm * passengers.length * 100
-      ) / 100;
-
-      // 9. Generate PNR
-      const pnr = generatePNR();
-
-      // 10. Create booking
-      const [booking] = await Booking.create(
-        [{
-          pnr,
-          user: req.userId,
-          train: train._id,
-          inventory: inventory._id,
-          journeyDate: date,
-          travelClass,
-          passengers: passengers.map((passenger, index) => ({
-            name: passenger.name.trim(),
-            age: Number(passenger.age),
-            gender: passenger.gender,
-            seatNumber: selectedSeats[index].seatNumber,
-            coachNumber: selectedSeats[index].coachNumber
-          })),
-          totalFare: fare,
-          bookingStatus: "CONFIRMED",
-          paymentStatus: "PENDING"
-        }],
-        { session }
-      );
-
-      // 11. Mark seats as booked
-      for (const seat of selectedSeats) {
-        seat.status = "BOOKED";
-        seat.passengerId = req.userId;
-        seat.bookingId = booking._id;
-      }
-
-      inventory.availableSeats -= selectedSeats.length;
-      inventory.bookedSeats += selectedSeats.length;
-
-      await inventory.save({ session });
-
-      req.createdBooking = booking;
+    // 4. Find train and validate class
+    const train = await Train.findOne({
+      _id: trainId,
+      isActive: true
     });
 
-    return res.status(201).json({
-      success: true,
-      message: "Booking created successfully",
-      data: req.createdBooking
-    });
-
-  } catch (error) {
-    const errors = {
-      TRAIN_NOT_FOUND: [404, "Train not found"],
-      INVALID_CLASS: [400, "Travel class is not available"],
-      INVENTORY_NOT_FOUND: [404, "Seat inventory not found"],
-      INVALID_SEATS: [400, "One or more selected seats are invalid"],
-      SEATS_UNAVAILABLE: [409, "One or more seats are already booked"]
-    };
-
-    if (errors[error.message]) {
-      return res.status(errors[error.message][0]).json({
+    if (!train) {
+      return res.status(404).json({
         success: false,
-        message: errors[error.message][1]
+        message: "Train not found"
       });
     }
 
+    const selectedClass = train.classes.find(
+      item => item.classCode === travelClass
+    );
+
+    if (!selectedClass) {
+      return res.status(400).json({
+        success: false,
+        message: "Travel class is not available"
+      });
+    }
+
+    if (
+      !Number.isFinite(selectedClass.farePerKm) ||
+      selectedClass.farePerKm < 0 ||
+      !Number.isFinite(train.totalDistance) ||
+      train.totalDistance <= 0
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid fare configuration"
+      });
+    }
+
+    // 5. Find inventory
+    const inventory = await SeatInventory.findOne({
+      train: trainId,
+      journeyDate: date,
+      travelClass
+    });
+
+    if (!inventory) {
+      return res.status(404).json({
+        success: false,
+        message: "Seat inventory not found"
+      });
+    }
+
+    // 6. Match seats in the same order as seatIds
+    const seatMap = new Map(
+      inventory.seats.map(seat => [
+        seat._id.toString(),
+        seat
+      ])
+    );
+
+    const selectedSeats = seatIds.map(id =>
+      seatMap.get(id.toString())
+    );
+
+    if (selectedSeats.some(seat => !seat)) {
+      return res.status(400).json({
+        success: false,
+        message: "One or more selected seats are invalid"
+      });
+    }
+
+    if (selectedSeats.some(seat => seat.status !== "AVAILABLE")) {
+      return res.status(409).json({
+        success: false,
+        message: "One or more seats are already booked"
+      });
+    }
+
+    // 7. Calculate fare
+    const fare = Math.round(
+      train.totalDistance *
+      selectedClass.farePerKm *
+      passengers.length *
+      100
+    ) / 100;
+
+    // 8. Prepare IDs
+    bookingId = new mongoose.Types.ObjectId();
+    inventoryId = inventory._id;
+
+    reservedSeatIds = seatIds.map(
+      id => new mongoose.Types.ObjectId(id)
+    );
+
+    // Count seats required from each coach
+    const coachCounts = {};
+
+    for (const seat of selectedSeats) {
+      coachCounts[seat.coachNumber] =
+        (coachCounts[seat.coachNumber] || 0) + 1;
+    }
+
+    // 9. Atomically reserve all selected seats
+    const seatConditions = reservedSeatIds.map(id => ({
+      seats: {
+        $elemMatch: {
+          _id: id,
+          status: "AVAILABLE"
+        }
+      }
+    }));
+
+    const updatedInventory = await SeatInventory.findOneAndUpdate(
+      {
+        _id: inventoryId,
+        $and: seatConditions,
+        availableSeats: { $gte: reservedSeatIds.length }
+      },
+      {
+        $set: {
+          "seats.$[seat].status": "BOOKED",
+          "seats.$[seat].passengerId": req.userId,
+          "seats.$[seat].bookingId": bookingId
+        },
+        $inc: {
+          availableSeats: -reservedSeatIds.length,
+          bookedSeats: reservedSeatIds.length
+        }
+      },
+      {
+        new: true,
+        arrayFilters: [{
+          "seat._id": { $in: reservedSeatIds },
+          "seat.status": "AVAILABLE"
+        }],
+        runValidators: true
+      }
+    );
+
+    if (!updatedInventory) {
+      return res.status(409).json({
+        success: false,
+        message: "Seats are no longer available. Please select again."
+      });
+    }
+
+    seatsReserved = true;
+
+    // 10. Update coach-wise availability
+    for (const [coachNumber, count] of Object.entries(coachCounts)) {
+      const result = await SeatInventory.updateOne(
+        {
+          _id: inventoryId,
+          coaches: {
+            $elemMatch: {
+              coachNumber,
+              availableSeats: { $gte: count }
+            }
+          }
+        },
+        {
+          $inc: {
+            "coaches.$.availableSeats": -count
+          }
+        }
+      );
+
+      if (result.modifiedCount !== 1) {
+        throw new Error("COACH_AVAILABILITY_UPDATE_FAILED");
+      }
+
+      updatedCoaches.push({ coachNumber, count });
+    }
+
+    // 11. Prepare passenger-seat mapping
+    const bookingPassengers = passengers.map((passenger, index) => ({
+      name: passenger.name.trim(),
+      age: Number(passenger.age),
+      gender: passenger.gender,
+      seatId: selectedSeats[index]._id,
+      seatNumber: selectedSeats[index].seatNumber,
+      coachNumber: selectedSeats[index].coachNumber
+    }));
+
+    // 12. Create booking, retry duplicate PNR
+    let booking;
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        booking = await Booking.create({
+          _id: bookingId,
+          pnr: generatePNR(),
+          user: req.userId,
+          train: train._id,
+          inventory: inventoryId,
+          journeyDate: date,
+          travelClass,
+          passengers: bookingPassengers,
+          totalFare: fare,
+          bookingStatus: "PENDING",
+          paymentStatus: "PENDING"
+        });
+
+        break;
+      } catch (error) {
+        if (error.code === 11000 && error.keyPattern?.pnr) {
+          if (attempt === 4) throw error;
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: "Booking created successfully. Payment is pending.",
+      data: booking
+    });
+
+  } catch (error) {
     console.error("Booking error:", error);
+
+    // 13. Roll back coach availability updates
+    if (inventoryId && updatedCoaches.length > 0) {
+      for (const coach of updatedCoaches) {
+        try {
+          await SeatInventory.updateOne(
+            { _id: inventoryId },
+            {
+              $inc: {
+                "coaches.$[coach].availableSeats": coach.count
+              }
+            },
+            {
+              arrayFilters: [{
+                "coach.coachNumber": coach.coachNumber
+              }]
+            }
+          );
+        } catch (rollbackError) {
+          console.error("Coach rollback failed:", rollbackError);
+        }
+      }
+    }
+
+    // 14. Release reserved seats and restore counters
+    if (seatsReserved && inventoryId && bookingId) {
+      try {
+        await SeatInventory.updateOne(
+          {
+            _id: inventoryId,
+            seats: {
+              $elemMatch: {
+                bookingId,
+                status: "BOOKED"
+              }
+            }
+          },
+          {
+            $set: {
+              "seats.$[seat].status": "AVAILABLE",
+              "seats.$[seat].passengerId": null,
+              "seats.$[seat].bookingId": null
+            },
+            $inc: {
+              availableSeats: reservedSeatIds.length,
+              bookedSeats: -reservedSeatIds.length
+            }
+          },
+          {
+            arrayFilters: [{
+              "seat.bookingId": bookingId,
+              "seat.status": "BOOKED"
+            }]
+          }
+        );
+      } catch (rollbackError) {
+        console.error("Seat rollback failed:", rollbackError);
+      }
+    }
+
+    if (error.message === "COACH_AVAILABILITY_UPDATE_FAILED") {
+      return res.status(409).json({
+        success: false,
+        message: "Coach availability changed. Please try again."
+      });
+    }
 
     return res.status(500).json({
       success: false,
       message: "Booking failed"
     });
+  }
+};
+const getMyBookings = async (req, res) => {
+  try {
+    const bookings = await Booking.find({
+      user: req.userId
+    })
+      .populate("train")
+      .sort({ createdAt: -1 });
 
-  } finally {
-    await session.endSession();
+    return res.status(200).json({
+      success: true,
+      count: bookings.length,
+      data: bookings
+    });
+
+  } catch (error) {
+    console.error("Get my bookings error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch bookings"
+    });
+  }
+};
+
+
+const getBookingByPNR = async (req, res) => {
+  try {
+    const { pnr } = req.params;
+
+    if (!/^\d{10}$/.test(pnr)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid PNR format"
+      });
+    }
+
+    const booking = await Booking.findOne({
+      pnr,
+      user: req.userId
+    }).populate("train");
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found"
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: booking
+    });
+
+  } catch (error) {
+    console.error("Get booking by PNR error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch booking"
+    });
+  }
+};
+
+const cancelBooking = async (req, res) => {
+  let previousStatus = null;
+  let bookingId = null;
+
+  try {
+    const { id } = req.params;
+
+    // 1. Validate booking ID
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid booking ID"
+      });
+    }
+
+    // 2. Find and claim the booking for cancellation
+    const booking = await Booking.findOne({
+      _id: id,
+      user: req.userId
+    });
+
+    if (!booking) {
+      return res.status(404).json({
+        success: false,
+        message: "Booking not found"
+      });
+    }
+
+    if (booking.bookingStatus === "CANCELLED") {
+      return res.status(400).json({
+        success: false,
+        message: "Booking is already cancelled"
+      });
+    }
+
+    if (!["PENDING", "CONFIRMED"].includes(booking.bookingStatus)) {
+      return res.status(400).json({
+        success: false,
+        message: "This booking cannot be cancelled"
+      });
+    }
+
+    previousStatus = booking.bookingStatus;
+    bookingId = booking._id;
+
+    // Atomically change status to prevent duplicate cancellation
+    const claimedBooking = await Booking.findOneAndUpdate(
+      {
+        _id: bookingId,
+        user: req.userId,
+        bookingStatus: previousStatus
+      },
+      {
+        $set: {
+          bookingStatus: "CANCELLED"
+        }
+      },
+      { new: true }
+    );
+
+    if (!claimedBooking) {
+      return res.status(409).json({
+        success: false,
+        message: "Booking status changed. Please try again."
+      });
+    }
+
+    // 3. Get passenger seat IDs
+    const seatIds = booking.passengers.map(
+      passenger => passenger.seatId
+    );
+
+    if (
+      seatIds.length === 0 ||
+      seatIds.some(id => !id) ||
+      new Set(seatIds.map(id => id.toString())).size !== seatIds.length
+    ) {
+      throw new Error("INVALID_BOOKING_SEAT_IDS");
+    }
+
+    // 4. Count seats per coach
+    const coachCounts = {};
+
+    for (const passenger of booking.passengers) {
+      coachCounts[passenger.coachNumber] =
+        (coachCounts[passenger.coachNumber] || 0) + 1;
+    }
+
+    // 5. Prepare atomic inventory update
+    const seatConditions = seatIds.map(seatId => ({
+      seats: {
+        $elemMatch: {
+          _id: seatId,
+          bookingId: booking._id,
+          status: "BOOKED"
+        }
+      }
+    }));
+
+    const update = {
+      $set: {},
+      $inc: {
+        availableSeats: seatIds.length,
+        bookedSeats: -seatIds.length
+      }
+    };
+
+    // Release selected seats
+    update.$set["seats.$[seat].status"] = "AVAILABLE";
+    update.$set["seats.$[seat].passengerId"] = null;
+    update.$set["seats.$[seat].bookingId"] = null;
+
+    const arrayFilters = [{
+      "seat._id": { $in: seatIds },
+      "seat.bookingId": booking._id,
+      "seat.status": "BOOKED"
+    }];
+
+    // Restore availability of each affected coach
+    let index = 0;
+
+    for (const [coachNumber, count] of Object.entries(coachCounts)) {
+      const identifier = `coach${index++}`;
+
+      update.$inc[`coaches.$[${identifier}].availableSeats`] = count;
+
+      arrayFilters.push({
+        [`${identifier}.coachNumber`]: coachNumber
+      });
+    }
+
+    // 6. Release seats and restore counters atomically
+    const inventoryResult = await SeatInventory.updateOne(
+      {
+        _id: booking.inventory,
+        $and: seatConditions
+      },
+      update,
+      { arrayFilters }
+    );
+
+    if (inventoryResult.modifiedCount !== 1) {
+      throw new Error("INVENTORY_RELEASE_FAILED");
+    }
+
+    // 7. Success response
+    return res.status(200).json({
+      success: true,
+      message: "Booking cancelled successfully",
+      data: {
+        pnr: booking.pnr,
+        bookingStatus: "CANCELLED",
+        releasedSeats: seatIds.length
+      }
+    });
+
+  } catch (error) {
+    console.error("Cancel booking error:", error);
+
+    // Restore booking status if inventory release failed
+    if (bookingId && previousStatus) {
+      try {
+        await Booking.updateOne(
+          {
+            _id: bookingId,
+            bookingStatus: "CANCELLED"
+          },
+          {
+            $set: {
+              bookingStatus: previousStatus
+            }
+          }
+        );
+      } catch (rollbackError) {
+        console.error("Booking rollback failed:", rollbackError);
+      }
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to cancel booking"
+    });
   }
 };
 
 module.exports = {
-  createBooking
+  createBooking,
+  getMyBookings,
+  getBookingByPNR,
+  cancelBooking,
 };

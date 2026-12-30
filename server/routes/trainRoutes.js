@@ -19,7 +19,7 @@ const {
 // Admin routes
 router.post("/", protect, adminOnly, createTrain);
 
-router.get("/search", protect, searchTrains);
+router.get("/search", searchTrains);
 router.put("/:id", protect, adminOnly, updateTrain);
 router.delete("/:id", protect, adminOnly, deleteTrain);
 
