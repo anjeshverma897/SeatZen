@@ -77,6 +77,19 @@ const seatSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Booking",
       default: null
+    },
+
+    // User who temporarily holds the seat
+    lockedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
+    },
+
+    // Time when temporary lock expires
+    lockExpiresAt: {
+      type: Date,
+      default: null
     }
   },
   { _id: true }
@@ -180,6 +193,12 @@ seatInventorySchema.index(
   { train: 1, journeyDate: 1, travelClass: 1 },
   { unique: true }
 );
+
+// Find seats whose temporary locks have expired
+seatInventorySchema.index({
+  "seats.status": 1,
+  "seats.lockExpiresAt": 1
+});
 
 module.exports = mongoose.model(
   "SeatInventory",

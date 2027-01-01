@@ -1,6 +1,8 @@
 
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate, Link } from "react-router-dom";
+import { io } from "socket.io-client";
+
 import Navbar from "../components/Navbar";
 import { api } from "../services/api";
 
@@ -28,8 +30,37 @@ function SeatSelection() {
   const [selectedSeats, setSelectedSeats] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [processingSeatIds, setProcessingSeatIds] = useState([]);
 
   // Fetch seat inventory from backend
+  const fetchSeats = async () => {
+    try {
+      setLoading(true);
+      setError("");
+
+      const params = new URLSearchParams({
+        trainId: train._id,
+        journeyDate: date,
+        travelClass
+      });
+
+      const result = await api(
+        `/seat-inventory/availability?${params.toString()}`
+      );
+
+      setInventory(result.data);
+
+    } catch (err) {
+      console.error("Seat inventory error:", err);
+      setError(err.message || "Unable to load seats.");
+
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Initial seat inventory loading
   useEffect(() => {
     if (!train?._id || !date || !travelClass) {
       setError("Journey details are missing. Please search again.");
@@ -37,54 +68,228 @@ function SeatSelection() {
       return;
     }
 
-    const fetchSeats = async () => {
-      try {
-        setLoading(true);
-        setError("");
-
-        const params = new URLSearchParams({
-          trainId: train._id,
-          journeyDate: date,
-          travelClass
-        });
-
-        const result = await api(
-          `/seat-inventory/availability?${params.toString()}`
-        );
-
-        setInventory(result.data);
-
-      } catch (err) {
-        console.error("Seat inventory error:", err);
-        setError(err.message || "Unable to load seats.");
-      } finally {
-        setLoading(false);
-      }
-    };
-
     fetchSeats();
   }, [train?._id, date, travelClass]);
 
-  // Select or deselect a seat
-  const toggleSeat = (seat) => {
-    if (seat.status !== "AVAILABLE") return;
+  // =====================================
+  // Real-Time Seat Updates using Socket.IO
+  // =====================================
 
-    setSelectedSeats(previous => {
-      const alreadySelected = previous.some(
-        item => item._id === seat._id
+  useEffect(() => {
+    if (!inventory?._id) return;
+
+    const socket = io("http://localhost:8000", {
+      withCredentials: true
+    });
+
+    socket.on("connect", () => {
+      console.log("Connected to SeatZen real-time server");
+
+      socket.emit(
+        "join-seat-inventory",
+        inventory._id
+      );
+    });
+
+    socket.on("seat-updated", (data) => {
+      if (data.inventoryId !== inventory._id) return;
+
+      setInventory(previous => {
+        if (!previous) return previous;
+
+        const updatedSeats = previous.seats.map(seat => {
+          if (!data.seatIds.includes(seat._id)) {
+            return seat;
+          }
+
+          return {
+            ...seat,
+            status: data.status,
+            lockedBy: data.lockedBy,
+            lockExpiresAt: data.lockExpiresAt
+          };
+        });
+
+        // Calculate available seats
+        const availableSeats = updatedSeats.filter(
+          seat => seat.status === "AVAILABLE"
+        ).length;
+
+        // Update coach availability
+        const updatedCoaches = previous.coaches.map(coach => {
+          const coachAvailableSeats = updatedSeats.filter(
+            seat =>
+              seat.coachNumber === coach.coachNumber &&
+              seat.status === "AVAILABLE"
+          ).length;
+
+          return {
+            ...coach,
+            availableSeats: coachAvailableSeats
+          };
+        });
+
+        return {
+          ...previous,
+          seats: updatedSeats,
+          availableSeats,
+          coaches: updatedCoaches
+        };
+      });
+
+      // Remove seats from local selection if another user
+      // has locked or booked them.
+      if (data.status !== "AVAILABLE") {
+        setSelectedSeats(previous =>
+          previous.filter(seat =>
+            !data.seatIds.includes(seat._id)
+          )
+        );
+      }
+    });
+
+    socket.on("connect_error", (err) => {
+      console.error("Socket connection error:", err.message);
+    });
+
+    return () => {
+      socket.emit(
+        "leave-seat-inventory",
+        inventory._id
       );
 
-      if (alreadySelected) {
-        return previous.filter(
-          item => item._id !== seat._id
+      socket.disconnect();
+    };
+
+  }, [inventory?._id]);
+
+  // =====================================
+  // Lock or Release a Seat
+  // =====================================
+
+  const toggleSeat = async (seat) => {
+    if (processingSeatIds.includes(seat._id)) return;
+
+    setActionError("");
+
+    const alreadySelected = selectedSeats.some(
+      item => item._id === seat._id
+    );
+
+    // Release selected seat
+    if (alreadySelected) {
+      try {
+        setProcessingSeatIds(previous => [
+          ...previous,
+          seat._id
+        ]);
+
+        await api("/seat-inventory/release", {
+          method: "POST",
+          body: JSON.stringify({
+            inventoryId: inventory._id,
+            seatIds: [seat._id]
+          })
+        });
+
+        setSelectedSeats(previous =>
+          previous.filter(item => item._id !== seat._id)
+        );
+
+        setInventory(previous => ({
+          ...previous,
+          seats: previous.seats.map(item =>
+            item._id === seat._id
+              ? {
+                  ...item,
+                  status: "AVAILABLE",
+                  lockedBy: null,
+                  lockExpiresAt: null
+                }
+              : item
+          )
+        }));
+
+      } catch (err) {
+        console.error("Seat release error:", err);
+
+        setActionError(
+          err.message || "Unable to release this seat."
+        );
+
+        await fetchSeats();
+
+      } finally {
+        setProcessingSeatIds(previous =>
+          previous.filter(id => id !== seat._id)
         );
       }
 
-      return [...previous, seat];
-    });
+      return;
+    }
+
+    // Only AVAILABLE seats can be selected
+    if (seat.status !== "AVAILABLE") return;
+
+    // Maximum 6 seats per booking
+    if (selectedSeats.length >= 6) {
+      setActionError("You can select a maximum of 6 seats.");
+      return;
+    }
+
+    // Lock seat on backend
+    try {
+      setProcessingSeatIds(previous => [
+        ...previous,
+        seat._id
+      ]);
+
+      await api("/seat-inventory/lock", {
+        method: "POST",
+        body: JSON.stringify({
+          inventoryId: inventory._id,
+          seatIds: [seat._id]
+        })
+      });
+
+      setSelectedSeats(previous => [
+        ...previous,
+        seat
+      ]);
+
+      setInventory(previous => ({
+        ...previous,
+        seats: previous.seats.map(item =>
+          item._id === seat._id
+            ? {
+                ...item,
+                status: "LOCKED"
+              }
+            : item
+        )
+      }));
+
+    } catch (err) {
+      console.error("Seat locking error:", err);
+
+      setActionError(
+        err.message ||
+        "This seat is no longer available. Please select another seat."
+      );
+
+      await fetchSeats();
+
+    } finally {
+      setProcessingSeatIds(previous =>
+        previous.filter(id => id !== seat._id)
+      );
+    }
   };
 
-  // Continue to passenger details
+  // =====================================
+  // Continue to Passenger Details
+  // =====================================
+
   const handleContinue = () => {
     if (selectedSeats.length === 0) {
       alert("Please select at least one seat.");
@@ -104,7 +309,10 @@ function SeatSelection() {
     });
   };
 
-  // Missing journey details
+  // =====================================
+  // Missing Journey Details
+  // =====================================
+
   if (!location.state) {
     return (
       <>
@@ -125,6 +333,10 @@ function SeatSelection() {
       </>
     );
   }
+
+  // =====================================
+  // Main UI
+  // =====================================
 
   return (
     <>
@@ -205,15 +417,15 @@ function SeatSelection() {
             </div>
           )}
 
-          {/* Seat layout */}
+          {/* Seat Layout */}
           {!loading && !error && inventory && (
 
             <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,2fr)_minmax(280px,1fr)] gap-6 items-start">
 
-              {/* Seats container */}
+              {/* Seats Container */}
               <div className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 md:p-7">
 
-                {/* Seat heading */}
+                {/* Seat Heading */}
                 <div className="flex flex-wrap justify-between items-center gap-4">
 
                   <div>
@@ -231,6 +443,18 @@ function SeatSelection() {
                   </span>
 
                 </div>
+
+                {/* Action Error */}
+                {actionError && (
+                  <div className="mt-5 flex items-start gap-2 bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-sm">
+                    <AlertCircle
+                      size={18}
+                      className="shrink-0 mt-0.5"
+                    />
+
+                    <span>{actionError}</span>
+                  </div>
+                )}
 
                 {/* Legend */}
                 <div className="flex flex-wrap gap-5 mt-6 text-sm">
@@ -252,13 +476,14 @@ function SeatSelection() {
 
                 </div>
 
-                {/* Coach sections */}
+                {/* Coach Sections */}
                 <div className="mt-8 space-y-8">
 
                   {inventory.coaches?.map(coach => {
 
                     const coachSeats = inventory.seats?.filter(
-                      seat => seat.coachNumber === coach.coachNumber
+                      seat =>
+                        seat.coachNumber === coach.coachNumber
                     ) || [];
 
                     return (
@@ -267,7 +492,7 @@ function SeatSelection() {
                         className="border border-slate-200 rounded-xl p-3 sm:p-4"
                       >
 
-                        {/* Coach heading */}
+                        {/* Coach Heading */}
                         <div className="flex flex-wrap justify-between items-center gap-2 mb-5">
 
                           <h3 className="font-bold text-lg text-[#071B36]">
@@ -280,7 +505,7 @@ function SeatSelection() {
 
                         </div>
 
-                        {/* Seats grid */}
+                        {/* Seats Grid */}
                         <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 gap-2 sm:gap-3">
 
                           {coachSeats.map(seat => {
@@ -289,15 +514,22 @@ function SeatSelection() {
                               item => item._id === seat._id
                             );
 
-                            const isAvailable = seat.status === "AVAILABLE";
+                            const isAvailable =
+                              seat.status === "AVAILABLE";
+
+                            const isProcessing =
+                              processingSeatIds.includes(seat._id);
 
                             return (
                               <button
                                 key={seat._id}
                                 type="button"
-                                disabled={!isAvailable}
+                                disabled={
+                                  (!isAvailable && !isSelected) ||
+                                  isProcessing
+                                }
                                 onClick={() => toggleSeat(seat)}
-                                title={`${coach.coachNumber}-${seat.seatNumber} | ${seat.berthType} | ${seat.status}`}
+                                title={`${coach.coachNumber}-${seat.seatNumber} | ${seat.berthType} | ${isSelected ? "SELECTED" : seat.status}`}
                                 aria-pressed={isSelected}
                                 className={`
                                   min-h-16 rounded-lg border-2
@@ -310,10 +542,18 @@ function SeatSelection() {
                                         ? "bg-white border-slate-200 text-slate-700 hover:border-blue-500 hover:bg-blue-50"
                                         : "bg-slate-300 border-slate-300 text-slate-500 cursor-not-allowed"
                                   }
+                                  ${isProcessing ? "opacity-60 cursor-wait" : ""}
                                 `}
                               >
 
-                                <Armchair size={19} />
+                                {isProcessing ? (
+                                  <LoaderCircle
+                                    size={19}
+                                    className="animate-spin"
+                                  />
+                                ) : (
+                                  <Armchair size={19} />
+                                )}
 
                                 <span className="text-xs font-bold mt-1">
                                   {seat.seatNumber}
@@ -335,7 +575,8 @@ function SeatSelection() {
                     );
                   })}
 
-                  {(!inventory.seats || inventory.seats.length === 0) && (
+                  {(!inventory.seats ||
+                    inventory.seats.length === 0) && (
                     <p className="text-center text-slate-500 py-8">
                       No seats configured for this journey.
                     </p>
@@ -345,7 +586,7 @@ function SeatSelection() {
 
               </div>
 
-              {/* Booking summary */}
+              {/* Booking Summary */}
               <aside className="min-w-0 w-full bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 h-fit overflow-hidden lg:sticky lg:top-5">
 
                 <h2 className="text-xl font-bold text-[#071B36]">
@@ -354,7 +595,7 @@ function SeatSelection() {
 
                 <div className="border-t border-slate-200 my-5" />
 
-                {/* Journey information */}
+                {/* Journey Information */}
                 <div className="space-y-4 text-sm">
 
                   <div className="flex justify-between items-start gap-3">
@@ -411,7 +652,7 @@ function SeatSelection() {
 
                 <div className="border-t border-slate-200 my-5" />
 
-                {/* Selected seats */}
+                {/* Selected Seats */}
                 <h3 className="font-semibold mb-3">
                   Your selected seats
                 </h3>
@@ -448,11 +689,14 @@ function SeatSelection() {
                   </div>
                 )}
 
-                {/* Continue button */}
+                {/* Continue Button */}
                 <button
                   type="button"
                   onClick={handleContinue}
-                  disabled={selectedSeats.length === 0}
+                  disabled={
+                    selectedSeats.length === 0 ||
+                    processingSeatIds.length > 0
+                  }
                   className="w-full mt-6 bg-blue-700 text-white rounded-xl py-3 font-semibold flex items-center justify-center gap-2 hover:bg-blue-800 disabled:bg-slate-300 disabled:cursor-not-allowed transition"
                 >
                   Continue
@@ -460,7 +704,7 @@ function SeatSelection() {
                 </button>
 
                 <p className="text-xs text-slate-400 text-center mt-3">
-                  Seat availability will be checked again during booking.
+                  Selected seats are temporarily locked for 5 minutes.
                 </p>
 
               </aside>

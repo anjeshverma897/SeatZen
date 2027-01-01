@@ -3,12 +3,12 @@ const mongoose = require("mongoose");
 
 const SeatInventory = require("../models/SeatInventory");
 const Train = require("../models/Train");
+const releaseExpiredSeatLocks = require("../utils/seatLockCleanup");
 
 // Generate seats for a coach
 const generateCoachSeats = (coachNumber, totalSeats, travelClass) => {
   const seats = [];
 
-  // Illustrative berth patterns for each class
   const berthPatterns = {
     SL: [
       "LOWER", "MIDDLE", "UPPER",
@@ -25,9 +25,7 @@ const generateCoachSeats = (coachNumber, totalSeats, travelClass) => {
       "LOWER", "UPPER",
       "SIDE_LOWER", "SIDE_UPPER"
     ],
-    "1A": [
-      "LOWER", "UPPER"
-    ],
+    "1A": ["LOWER", "UPPER"],
     CC: ["SEAT"],
     EC: ["SEAT"]
   };
@@ -56,7 +54,6 @@ const createSeatInventory = async (req, res) => {
       coaches
     } = req.body;
 
-    // Validate required fields
     if (
       !trainId ||
       !journeyDate ||
@@ -70,7 +67,6 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    // Validate train ID
     if (!mongoose.isValidObjectId(trainId)) {
       return res.status(400).json({
         success: false,
@@ -78,7 +74,6 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    // Validate class
     const allowedClasses = ["SL", "3A", "2A", "1A", "CC", "EC"];
 
     if (!allowedClasses.includes(travelClass)) {
@@ -88,7 +83,6 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    // Validate journey date
     if (
       typeof journeyDate !== "string" ||
       !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate)
@@ -111,7 +105,6 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    // Validate coaches
     const coachNumbers = new Set();
 
     for (const coach of coaches) {
@@ -139,7 +132,6 @@ const createSeatInventory = async (req, res) => {
       coachNumbers.add(coachNumber);
     }
 
-    // 2. Check train exists
     const train = await Train.findOne({
       _id: trainId,
       isActive: true
@@ -152,7 +144,6 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    // 3. Check class is configured on train
     const selectedClass = train.classes.find(
       item => item.classCode === travelClass
     );
@@ -164,13 +155,11 @@ const createSeatInventory = async (req, res) => {
       });
     }
 
-    // 4. Calculate seats
     const totalSeats = coaches.reduce(
       (total, coach) => total + coach.totalSeats,
       0
     );
 
-    // 5. Generate all seats
     const allSeats = [];
     const coachConfigurations = [];
 
@@ -192,7 +181,6 @@ const createSeatInventory = async (req, res) => {
       allSeats.push(...generatedSeats);
     }
 
-    // 6. Create inventory
     const inventory = await SeatInventory.create({
       train: trainId,
       journeyDate: date,
@@ -262,6 +250,7 @@ const getSeatAvailability = async (req, res) => {
     }
 
     if (
+      typeof journeyDate !== "string" ||
       !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate)
     ) {
       return res.status(400).json({
@@ -282,6 +271,11 @@ const getSeatAvailability = async (req, res) => {
       });
     }
 
+    // Release expired locks and broadcast seat updates
+    const io = req.app.get("io");
+    await releaseExpiredSeatLocks(io);
+
+    // Fetch updated inventory
     const inventory = await SeatInventory.findOne({
       train: trainId,
       journeyDate: date,
@@ -301,6 +295,8 @@ const getSeatAvailability = async (req, res) => {
     return res.status(200).json({
       success: true,
       data: {
+        _id: inventory._id,
+
         train: inventory.train,
         journeyDate: inventory.journeyDate,
         travelClass: inventory.travelClass,
@@ -329,7 +325,260 @@ const getSeatAvailability = async (req, res) => {
   }
 };
 
+// 3. Temporarily lock selected seats
+const lockSeats = async (req, res) => {
+  try {
+    const { inventoryId, seatIds } = req.body;
+    const userId = req.userId;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
+    }
+
+    if (
+      !inventoryId ||
+      !Array.isArray(seatIds) ||
+      seatIds.length < 1 ||
+      seatIds.length > 6
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Inventory ID and 1-6 seat IDs are required"
+      });
+    }
+
+    if (
+      !mongoose.isValidObjectId(inventoryId) ||
+      !seatIds.every(id => mongoose.isValidObjectId(id)) ||
+      new Set(seatIds.map(id => id.toString())).size !== seatIds.length
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid or duplicate IDs"
+      });
+    }
+
+    const now = new Date();
+
+    // Lock duration: 5 minutes
+    const lockExpiresAt = new Date(now.getTime() + 5 * 60 * 1000);
+
+    const objectSeatIds = seatIds.map(
+      id => new mongoose.Types.ObjectId(id)
+    );
+
+    const seatConditions = objectSeatIds.map(id => ({
+      seats: {
+        $elemMatch: {
+          _id: id,
+          $or: [
+            { status: "AVAILABLE" },
+            {
+              status: "LOCKED",
+              lockExpiresAt: { $lte: now }
+            },
+            {
+              status: "LOCKED",
+              lockedBy: userId,
+              lockExpiresAt: { $gt: now }
+            }
+          ]
+        }
+      }
+    }));
+
+    // Atomically lock all requested seats
+    const inventory = await SeatInventory.findOneAndUpdate(
+      {
+        _id: inventoryId,
+        $and: seatConditions
+      },
+      {
+        $set: {
+          "seats.$[seat].status": "LOCKED",
+          "seats.$[seat].lockedBy": userId,
+          "seats.$[seat].lockExpiresAt": lockExpiresAt
+        }
+      },
+      {
+        new: true,
+        arrayFilters: [
+          {
+            "seat._id": { $in: objectSeatIds },
+            $or: [
+              { "seat.status": "AVAILABLE" },
+              {
+                "seat.status": "LOCKED",
+                "seat.lockExpiresAt": { $lte: now }
+              },
+              {
+                "seat.status": "LOCKED",
+                "seat.lockedBy": userId,
+                "seat.lockExpiresAt": { $gt: now }
+              }
+            ]
+          }
+        ]
+      }
+    );
+
+    if (!inventory) {
+      return res.status(409).json({
+        success: false,
+        message: "One or more seats are unavailable. Please select other seats."
+      });
+    }
+
+    const lockedSeats = inventory.seats.filter(seat =>
+      objectSeatIds.some(
+        id => id.toString() === seat._id.toString()
+      )
+    );
+
+    // Broadcast lock event to other connected users
+    const io = req.app.get("io");
+
+    io.to(`seat-inventory-${inventoryId}`).emit("seat-updated", {
+      inventoryId: inventoryId.toString(),
+      seatIds: lockedSeats.map(seat => seat._id.toString()),
+      status: "LOCKED",
+      lockedBy: userId.toString(),
+      lockExpiresAt
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Seats locked successfully for 5 minutes",
+      data: {
+        inventoryId: inventory._id,
+        lockExpiresAt,
+        seats: lockedSeats
+      }
+    });
+
+  } catch (error) {
+    console.error("Lock seats error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to lock seats"
+    });
+  }
+};
+
+// 4. Release temporarily locked seats
+const releaseSeats = async (req, res) => {
+  try {
+    const { inventoryId, seatIds } = req.body;
+    const userId = req.userId;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
+    }
+
+    if (
+      !inventoryId ||
+      !Array.isArray(seatIds) ||
+      seatIds.length < 1 ||
+      seatIds.length > 6
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Inventory ID and 1-6 seat IDs are required"
+      });
+    }
+
+    if (
+      !mongoose.isValidObjectId(inventoryId) ||
+      !seatIds.every(id => mongoose.isValidObjectId(id)) ||
+      new Set(seatIds.map(id => id.toString())).size !== seatIds.length
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid or duplicate IDs"
+      });
+    }
+
+    const objectSeatIds = seatIds.map(
+      id => new mongoose.Types.ObjectId(id)
+    );
+
+    const seatConditions = objectSeatIds.map(id => ({
+      seats: {
+        $elemMatch: {
+          _id: id,
+          status: "LOCKED",
+          lockedBy: userId
+        }
+      }
+    }));
+
+    const result = await SeatInventory.updateOne(
+      {
+        _id: inventoryId,
+        $and: seatConditions
+      },
+      {
+        $set: {
+          "seats.$[seat].status": "AVAILABLE",
+          "seats.$[seat].lockedBy": null,
+          "seats.$[seat].lockExpiresAt": null
+        }
+      },
+      {
+        arrayFilters: [
+          {
+            "seat._id": { $in: objectSeatIds },
+            "seat.status": "LOCKED",
+            "seat.lockedBy": userId
+          }
+        ]
+      }
+    );
+
+    if (result.modifiedCount !== 1) {
+      return res.status(409).json({
+        success: false,
+        message: "Seats could not be released. They may no longer belong to your lock."
+      });
+    }
+
+    // Broadcast release event to other connected users
+    const io = req.app.get("io");
+
+    io.to(`seat-inventory-${inventoryId}`).emit("seat-updated", {
+      inventoryId: inventoryId.toString(),
+      seatIds: seatIds.map(id => id.toString()),
+      status: "AVAILABLE",
+      releasedBy: userId.toString(),
+      lockedBy: null,
+      lockExpiresAt: null
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Seats released successfully"
+    });
+
+  } catch (error) {
+    console.error("Release seats error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to release seats"
+    });
+  }
+};
+
 module.exports = {
   createSeatInventory,
-  getSeatAvailability
+  getSeatAvailability,
+  lockSeats,
+  releaseSeats
 };

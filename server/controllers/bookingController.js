@@ -9,11 +9,16 @@ const SeatInventory = require("../models/SeatInventory");
 const generatePNR = () =>
   crypto.randomInt(1000000000, 10000000000).toString();
 
+// =====================================================
+// 1. CREATE BOOKING
+// =====================================================
+
 const createBooking = async (req, res) => {
   let inventoryId = null;
   let bookingId = null;
   let reservedSeatIds = [];
   let seatsReserved = false;
+
   const updatedCoaches = [];
 
   try {
@@ -39,6 +44,7 @@ const createBooking = async (req, res) => {
       });
     }
 
+    // 2. Authentication
     if (!req.userId) {
       return res.status(401).json({
         success: false,
@@ -46,6 +52,7 @@ const createBooking = async (req, res) => {
       });
     }
 
+    // 3. Validate train ID
     if (!mongoose.isValidObjectId(trainId)) {
       return res.status(400).json({
         success: false,
@@ -53,6 +60,7 @@ const createBooking = async (req, res) => {
       });
     }
 
+    // 4. Validate passengers and seats
     if (
       passengers.length < 1 ||
       passengers.length > 6 ||
@@ -66,7 +74,7 @@ const createBooking = async (req, res) => {
 
     if (
       !seatIds.every(id => mongoose.isValidObjectId(id)) ||
-      new Set(seatIds).size !== seatIds.length
+      new Set(seatIds.map(id => id.toString())).size !== seatIds.length
     ) {
       return res.status(400).json({
         success: false,
@@ -74,7 +82,7 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // 2. Validate passengers
+    // 5. Validate passenger details
     for (const passenger of passengers) {
       if (
         typeof passenger.name !== "string" ||
@@ -91,7 +99,7 @@ const createBooking = async (req, res) => {
       }
     }
 
-    // 3. Validate journey date
+    // 6. Validate journey date
     if (
       typeof journeyDate !== "string" ||
       !/^\d{4}-\d{2}-\d{2}$/.test(journeyDate)
@@ -114,7 +122,7 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // 4. Find train and validate class
+    // 7. Find train and validate class
     const train = await Train.findOne({
       _id: trainId,
       isActive: true
@@ -150,7 +158,7 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // 5. Find inventory
+    // 8. Find seat inventory
     const inventory = await SeatInventory.findOne({
       train: trainId,
       journeyDate: date,
@@ -164,7 +172,7 @@ const createBooking = async (req, res) => {
       });
     }
 
-    // 6. Match seats in the same order as seatIds
+    // 9. Match selected seats in the same order as seatIds
     const seatMap = new Map(
       inventory.seats.map(seat => [
         seat._id.toString(),
@@ -183,14 +191,37 @@ const createBooking = async (req, res) => {
       });
     }
 
-    if (selectedSeats.some(seat => seat.status !== "AVAILABLE")) {
+    // 10. Validate seat availability and lock ownership
+    const now = new Date();
+
+    const canBookSeat = (seat) => {
+      // Available seats can be booked directly
+      if (seat.status === "AVAILABLE") {
+        return true;
+      }
+
+      // Locked seats can only be booked by their lock owner
+      // while the lock is still active
+      if (
+        seat.status === "LOCKED" &&
+        seat.lockedBy?.toString() === req.userId.toString() &&
+        seat.lockExpiresAt &&
+        new Date(seat.lockExpiresAt) > now
+      ) {
+        return true;
+      }
+
+      return false;
+    };
+
+    if (selectedSeats.some(seat => !canBookSeat(seat))) {
       return res.status(409).json({
         success: false,
-        message: "One or more seats are already booked"
+        message: "One or more seats are unavailable or locked by another user"
       });
     }
 
-    // 7. Calculate fare
+    // 11. Calculate fare
     const fare = Math.round(
       train.totalDistance *
       selectedClass.farePerKm *
@@ -198,7 +229,7 @@ const createBooking = async (req, res) => {
       100
     ) / 100;
 
-    // 8. Prepare IDs
+    // 12. Prepare IDs
     bookingId = new mongoose.Types.ObjectId();
     inventoryId = inventory._id;
 
@@ -206,7 +237,7 @@ const createBooking = async (req, res) => {
       id => new mongoose.Types.ObjectId(id)
     );
 
-    // Count seats required from each coach
+    // 13. Count seats required from each coach
     const coachCounts = {};
 
     for (const seat of selectedSeats) {
@@ -214,12 +245,24 @@ const createBooking = async (req, res) => {
         (coachCounts[seat.coachNumber] || 0) + 1;
     }
 
-    // 9. Atomically reserve all selected seats
+    // 14. Atomically reserve all selected seats
+    // A seat must be AVAILABLE or LOCKED by this user
+    // with an unexpired lock.
+
     const seatConditions = reservedSeatIds.map(id => ({
       seats: {
         $elemMatch: {
           _id: id,
-          status: "AVAILABLE"
+          $or: [
+            {
+              status: "AVAILABLE"
+            },
+            {
+              status: "LOCKED",
+              lockedBy: req.userId,
+              lockExpiresAt: { $gt: now }
+            }
+          ]
         }
       }
     }));
@@ -228,13 +271,19 @@ const createBooking = async (req, res) => {
       {
         _id: inventoryId,
         $and: seatConditions,
-        availableSeats: { $gte: reservedSeatIds.length }
+        availableSeats: {
+          $gte: reservedSeatIds.length
+        }
       },
       {
         $set: {
           "seats.$[seat].status": "BOOKED",
           "seats.$[seat].passengerId": req.userId,
-          "seats.$[seat].bookingId": bookingId
+          "seats.$[seat].bookingId": bookingId,
+
+          // Clear temporary lock after successful seat reservation
+          "seats.$[seat].lockedBy": null,
+          "seats.$[seat].lockExpiresAt": null
         },
         $inc: {
           availableSeats: -reservedSeatIds.length,
@@ -243,10 +292,23 @@ const createBooking = async (req, res) => {
       },
       {
         new: true,
-        arrayFilters: [{
-          "seat._id": { $in: reservedSeatIds },
-          "seat.status": "AVAILABLE"
-        }],
+        arrayFilters: [
+          {
+            "seat._id": {
+              $in: reservedSeatIds
+            },
+            $or: [
+              {
+                "seat.status": "AVAILABLE"
+              },
+              {
+                "seat.status": "LOCKED",
+                "seat.lockedBy": req.userId,
+                "seat.lockExpiresAt": { $gt: now }
+              }
+            ]
+          }
+        ],
         runValidators: true
       }
     );
@@ -254,13 +316,13 @@ const createBooking = async (req, res) => {
     if (!updatedInventory) {
       return res.status(409).json({
         success: false,
-        message: "Seats are no longer available. Please select again."
+        message: "Seats are no longer available or your seat lock has expired. Please select again."
       });
     }
 
     seatsReserved = true;
 
-    // 10. Update coach-wise availability
+    // 15. Update coach-wise availability
     for (const [coachNumber, count] of Object.entries(coachCounts)) {
       const result = await SeatInventory.updateOne(
         {
@@ -268,7 +330,9 @@ const createBooking = async (req, res) => {
           coaches: {
             $elemMatch: {
               coachNumber,
-              availableSeats: { $gte: count }
+              availableSeats: {
+                $gte: count
+              }
             }
           }
         },
@@ -283,10 +347,13 @@ const createBooking = async (req, res) => {
         throw new Error("COACH_AVAILABILITY_UPDATE_FAILED");
       }
 
-      updatedCoaches.push({ coachNumber, count });
+      updatedCoaches.push({
+        coachNumber,
+        count
+      });
     }
 
-    // 11. Prepare passenger-seat mapping
+    // 16. Prepare passenger-seat mapping
     const bookingPassengers = passengers.map((passenger, index) => ({
       name: passenger.name.trim(),
       age: Number(passenger.age),
@@ -296,7 +363,7 @@ const createBooking = async (req, res) => {
       coachNumber: selectedSeats[index].coachNumber
     }));
 
-    // 12. Create booking, retry duplicate PNR
+    // 17. Create booking and retry duplicate PNR
     let booking;
 
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -318,13 +385,18 @@ const createBooking = async (req, res) => {
         break;
       } catch (error) {
         if (error.code === 11000 && error.keyPattern?.pnr) {
-          if (attempt === 4) throw error;
+          if (attempt === 4) {
+            throw error;
+          }
+
           continue;
         }
+
         throw error;
       }
     }
 
+    // 18. Success response
     return res.status(201).json({
       success: true,
       message: "Booking created successfully. Payment is pending.",
@@ -334,21 +406,25 @@ const createBooking = async (req, res) => {
   } catch (error) {
     console.error("Booking error:", error);
 
-    // 13. Roll back coach availability updates
+    // 19. Roll back coach availability updates
     if (inventoryId && updatedCoaches.length > 0) {
       for (const coach of updatedCoaches) {
         try {
           await SeatInventory.updateOne(
-            { _id: inventoryId },
+            {
+              _id: inventoryId
+            },
             {
               $inc: {
                 "coaches.$[coach].availableSeats": coach.count
               }
             },
             {
-              arrayFilters: [{
-                "coach.coachNumber": coach.coachNumber
-              }]
+              arrayFilters: [
+                {
+                  "coach.coachNumber": coach.coachNumber
+                }
+              ]
             }
           );
         } catch (rollbackError) {
@@ -357,7 +433,7 @@ const createBooking = async (req, res) => {
       }
     }
 
-    // 14. Release reserved seats and restore counters
+    // 20. Release reserved seats and restore counters
     if (seatsReserved && inventoryId && bookingId) {
       try {
         await SeatInventory.updateOne(
@@ -374,7 +450,9 @@ const createBooking = async (req, res) => {
             $set: {
               "seats.$[seat].status": "AVAILABLE",
               "seats.$[seat].passengerId": null,
-              "seats.$[seat].bookingId": null
+              "seats.$[seat].bookingId": null,
+              "seats.$[seat].lockedBy": null,
+              "seats.$[seat].lockExpiresAt": null
             },
             $inc: {
               availableSeats: reservedSeatIds.length,
@@ -382,10 +460,12 @@ const createBooking = async (req, res) => {
             }
           },
           {
-            arrayFilters: [{
-              "seat.bookingId": bookingId,
-              "seat.status": "BOOKED"
-            }]
+            arrayFilters: [
+              {
+                "seat.bookingId": bookingId,
+                "seat.status": "BOOKED"
+              }
+            ]
           }
         );
       } catch (rollbackError) {
@@ -406,6 +486,11 @@ const createBooking = async (req, res) => {
     });
   }
 };
+
+// =====================================================
+// 2. GET MY BOOKINGS
+// =====================================================
+
 const getMyBookings = async (req, res) => {
   try {
     const bookings = await Booking.find({
@@ -430,6 +515,9 @@ const getMyBookings = async (req, res) => {
   }
 };
 
+// =====================================================
+// 3. GET BOOKING BY PNR
+// =====================================================
 
 const getBookingByPNR = async (req, res) => {
   try {
@@ -469,6 +557,10 @@ const getBookingByPNR = async (req, res) => {
   }
 };
 
+// =====================================================
+// 4. CANCEL BOOKING
+// =====================================================
+
 const cancelBooking = async (req, res) => {
   let previousStatus = null;
   let bookingId = null;
@@ -484,7 +576,7 @@ const cancelBooking = async (req, res) => {
       });
     }
 
-    // 2. Find and claim the booking for cancellation
+    // 2. Find booking belonging to logged-in user
     const booking = await Booking.findOne({
       _id: id,
       user: req.userId
@@ -514,7 +606,7 @@ const cancelBooking = async (req, res) => {
     previousStatus = booking.bookingStatus;
     bookingId = booking._id;
 
-    // Atomically change status to prevent duplicate cancellation
+    // 3. Atomically change status to prevent duplicate cancellation
     const claimedBooking = await Booking.findOneAndUpdate(
       {
         _id: bookingId,
@@ -526,7 +618,9 @@ const cancelBooking = async (req, res) => {
           bookingStatus: "CANCELLED"
         }
       },
-      { new: true }
+      {
+        new: true
+      }
     );
 
     if (!claimedBooking) {
@@ -536,7 +630,7 @@ const cancelBooking = async (req, res) => {
       });
     }
 
-    // 3. Get passenger seat IDs
+    // 4. Get passenger seat IDs
     const seatIds = booking.passengers.map(
       passenger => passenger.seatId
     );
@@ -549,7 +643,7 @@ const cancelBooking = async (req, res) => {
       throw new Error("INVALID_BOOKING_SEAT_IDS");
     }
 
-    // 4. Count seats per coach
+    // 5. Count seats per coach
     const coachCounts = {};
 
     for (const passenger of booking.passengers) {
@@ -557,7 +651,7 @@ const cancelBooking = async (req, res) => {
         (coachCounts[passenger.coachNumber] || 0) + 1;
     }
 
-    // 5. Prepare atomic inventory update
+    // 6. Prepare atomic inventory update
     const seatConditions = seatIds.map(seatId => ({
       seats: {
         $elemMatch: {
@@ -580,14 +674,20 @@ const cancelBooking = async (req, res) => {
     update.$set["seats.$[seat].status"] = "AVAILABLE";
     update.$set["seats.$[seat].passengerId"] = null;
     update.$set["seats.$[seat].bookingId"] = null;
+    update.$set["seats.$[seat].lockedBy"] = null;
+    update.$set["seats.$[seat].lockExpiresAt"] = null;
 
-    const arrayFilters = [{
-      "seat._id": { $in: seatIds },
-      "seat.bookingId": booking._id,
-      "seat.status": "BOOKED"
-    }];
+    const arrayFilters = [
+      {
+        "seat._id": {
+          $in: seatIds
+        },
+        "seat.bookingId": booking._id,
+        "seat.status": "BOOKED"
+      }
+    ];
 
-    // Restore availability of each affected coach
+    // 7. Restore availability of each affected coach
     let index = 0;
 
     for (const [coachNumber, count] of Object.entries(coachCounts)) {
@@ -600,21 +700,23 @@ const cancelBooking = async (req, res) => {
       });
     }
 
-    // 6. Release seats and restore counters atomically
+    // 8. Release seats and restore counters atomically
     const inventoryResult = await SeatInventory.updateOne(
       {
         _id: booking.inventory,
         $and: seatConditions
       },
       update,
-      { arrayFilters }
+      {
+        arrayFilters
+      }
     );
 
     if (inventoryResult.modifiedCount !== 1) {
       throw new Error("INVENTORY_RELEASE_FAILED");
     }
 
-    // 7. Success response
+    // 9. Success response
     return res.status(200).json({
       success: true,
       message: "Booking cancelled successfully",
@@ -649,14 +751,18 @@ const cancelBooking = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-      message: "Unable to cancel booking"
+      message: "Unable to fetch or cancel booking"
     });
   }
 };
+
+// =====================================================
+// 5. EXPORT CONTROLLERS
+// =====================================================
 
 module.exports = {
   createBooking,
   getMyBookings,
   getBookingByPNR,
-  cancelBooking,
+  cancelBooking
 };
