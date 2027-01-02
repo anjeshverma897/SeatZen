@@ -159,5 +159,4 @@ Some of the important engineering problems this project is intended to explore a
 ----
 
 
-**Developer:** Anjesh Verma  
-**Project:** SeatZen — Railway Ticket Booking System
+
